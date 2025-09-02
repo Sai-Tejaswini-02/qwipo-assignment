@@ -1,0 +1,60 @@
+// Corrected src/database/init.js
+
+const sqlite3 = require('sqlite3').verbose();
+const path = require('path');
+
+// Use an absolute path to avoid issues with different working directories
+const dbPath = path.join(__dirname, '..', '..', 'database.db');
+
+exports.init = () => {
+    const db = new sqlite3.Database(dbPath, (err) => {
+        if (err) {
+            console.error('Error opening database:', err.message);
+            return;
+        }
+        console.log('Connected to SQLite database for initialization.');
+
+        db.serialize(() => {
+            // Create Customers Table
+            db.run(`
+                CREATE TABLE IF NOT EXISTS customers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    firstName TEXT NOT NULL,
+                    lastName TEXT NOT NULL,
+                    phone TEXT NOT NULL UNIQUE,
+                    createdAt DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            `, (err) => {
+                if (err) {
+                    return console.error('Error creating customers table:', err.message);
+                }
+                console.log('Customers table created or already exists.');
+            });
+
+            // Create Addresses Table
+            db.run(`
+                CREATE TABLE IF NOT EXISTS addresses (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    customerId INTEGER NOT NULL,
+                    addressLine TEXT NOT NULL,
+                    city TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    pincode TEXT NOT NULL,
+                    FOREIGN KEY (customerId) REFERENCES customers(id) ON DELETE CASCADE
+                )
+            `, (err) => {
+                if (err) {
+                    return console.error('Error creating addresses table:', err.message);
+                }
+                console.log('Addresses table created or already exists.');
+            });
+
+            db.close((err) => {
+                if (err) {
+                    return console.error(err.message);
+                }
+                console.log('Database initialization complete. Closed the database connection.');
+            });
+        });
+    });
+};

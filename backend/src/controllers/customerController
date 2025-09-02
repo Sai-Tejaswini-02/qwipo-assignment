@@ -1,0 +1,224 @@
+const sqlite3 = require('sqlite3').verbose();
+const { open } = require('sqlite');
+
+// Async function to open the database connection
+const openDb = async () => {
+  return open({
+    filename: './database.db',
+    driver: sqlite3.Database,
+  });
+};
+
+// @desc    Create a new customer with one or more addresses
+// @route   POST /api/customers
+exports.createCustomer = async (req, res, next) => {
+  const { firstName, lastName, phone, addresses } = req.body;
+
+  if (!firstName || !lastName || !phone || !Array.isArray(addresses) || addresses.length === 0) {
+    return res.status(400).json({ error: 'All fields including at least one address are required.' });
+  }
+
+  const db = await openDb();
+  try {
+    await db.exec('BEGIN TRANSACTION');
+
+    const customerResult = await db.run(
+      'INSERT INTO customers (firstName, lastName, phone) VALUES (?, ?, ?)',
+      [firstName, lastName, phone]
+    );
+    const customerId = customerResult.lastID;
+
+    const stmt = await db.prepare('INSERT INTO addresses (customerId, addressLine, city, state, pincode) VALUES (?, ?, ?, ?, ?)');
+    for (const addr of addresses) {
+      if (!addr.addressLine || !addr.city || !addr.state || !addr.pincode) {
+        throw new Error('All address fields are required.');
+      }
+      await stmt.run(customerId, addr.addressLine, addr.city, addr.state, addr.pincode);
+    }
+    await stmt.finalize();
+
+    await db.exec('COMMIT');
+
+    const newCustomer = await db.get('SELECT * FROM customers WHERE id = ?', customerId);
+    const newAddresses = await db.all('SELECT * FROM addresses WHERE customerId = ?', customerId);
+    
+    res.status(201).json({ ...newCustomer, addresses: newAddresses });
+
+  } catch (error) {
+    await db.exec('ROLLBACK');
+    if (error.message.includes('UNIQUE constraint failed')) {
+        return res.status(409).json({ error: `Customer with phone number ${phone} already exists. `});
+    }
+    next(error); // Pass to central error handler
+  } finally {
+    await db.close();
+  }
+};
+
+
+// @desc    Get all customers with filtering, sorting, and pagination
+// @route   GET /api/customers
+exports.getCustomers = async (req, res, next) => {
+  const { page = 1, limit = 10, sortBy = 'id', order = 'ASC', search, city, state, pincode } = req.query;
+  
+  const offset = (page - 1) * limit;
+  let query = `
+    SELECT
+      c.id, c.firstName, c.lastName, c.phone,
+      COUNT(a.id) as addressCount
+    FROM customers c
+    LEFT JOIN addresses a ON c.id = a.customerId
+  `;
+  const params = [];
+  const whereClauses = [];
+
+  if (search) {
+      whereClauses.push((`c.firstName LIKE ? OR c.lastName LIKE ? OR c.phone LIKE ?`));
+      const searchTerm = `%${search}%`;
+      params.push(searchTerm, searchTerm, searchTerm);
+  }
+  if (city) { whereClauses.push(`a.city LIKE ?`); params.push(`%${city}%`); }
+  if (state) { whereClauses.push(`a.state LIKE ?`); params.push(`%${state}%`); }
+  if (pincode) { whereClauses.push(`a.pincode LIKE ?`); params.push(`%${pincode}%`); }
+
+  if(whereClauses.length > 0) {
+      query += ` WHERE ${whereClauses.join(' AND ')}`;
+  }
+  
+  query += ` GROUP BY c.id`;
+
+  // Validate sortBy and order to prevent SQL injection
+  const validSortColumns = ['id', 'firstName', 'lastName', 'addressCount'];
+  const validOrder = ['ASC', 'DESC'];
+  if (validSortColumns.includes(sortBy) && validOrder.includes(order.toUpperCase())) {
+    query += ` ORDER BY ${sortBy} ${order.toUpperCase()}`;
+  }
+
+  query += ` LIMIT ? OFFSET ?`;
+  params.push(limit, offset);
+
+  const db = await openDb();
+  try {
+    const customers = await db.all(query, params);
+    const totalResult = await db.get('SELECT COUNT(DISTINCT id) as count FROM customers'); // A simplified count for pagination
+    
+    res.status(200).json({
+      data: customers,
+      pagination: {
+        total: totalResult.count,
+        page: parseInt(page),
+        limit: parseInt(limit),
+        totalPages: Math.ceil(totalResult.count / limit)
+      }
+    });
+  } catch (error) {
+    next(error);
+  } finally {
+    await db.close();
+  }
+};
+
+
+// @desc    Get a single customer by ID with all their addresses
+// @route   GET /api/customers/:id
+exports.getCustomerById = async (req, res, next) => {
+  const db = await openDb();
+  try {
+    const customer = await db.get('SELECT * FROM customers WHERE id = ?', [req.params.id]);
+    if (!customer) {
+      return res.status(404).json({ error: 'Customer not found.' });
+    }
+    const addresses = await db.all('SELECT * FROM addresses WHERE customerId = ?', [req.params.id]);
+    res.status(200).json({ ...customer, addresses });
+  } catch (error) {
+    next(error);
+  } finally {
+    await db.close();
+  }
+};
+
+
+// @desc    Update customer's personal details (not addresses)
+// @route   PUT /api/customers/:id
+exports.updateCustomer = async (req, res, next) => {
+  const { firstName, lastName, phone } = req.body;
+  
+  if (!firstName && !lastName && !phone) {
+    return res.status(400).json({ error: 'At least one field (firstName, lastName, phone) is required.' });
+  }
+
+  const db = await openDb();
+  try {
+    // Check if customer exists
+    const existingCustomer = await db.get('SELECT * FROM customers WHERE id = ?', [req.params.id]);
+    if (!existingCustomer) {
+      return res.status(404).json({ error: 'Customer not found.' });
+    }
+
+    const newFirstName = firstName || existingCustomer.firstName;
+    const newLastName = lastName || existingCustomer.lastName;
+    const newPhone = phone || existingCustomer.phone;
+    
+    await db.run(
+      'UPDATE customers SET firstName = ?, lastName = ?, phone = ? WHERE id = ?',
+      [newFirstName, newLastName, newPhone, req.params.id]
+    );
+
+    const updatedCustomer = await db.get('SELECT * FROM customers WHERE id = ?', [req.params.id]);
+    res.status(200).json(updatedCustomer);
+
+  } catch (error) {
+    if (error.message.includes('UNIQUE constraint failed')) {
+        return res.status(409).json({ error:`Customer with phone number ${phone} already exists.` });
+    }
+    next(error);
+  } finally {
+    await db.close();
+  }
+};
+
+
+// @desc    Delete a customer record (addresses are deleted via CASCADE)
+// @route   DELETE /api/customers/:id
+exports.deleteCustomer = async (req, res, next) => {
+  const db = await openDb();
+  try {
+    const result = await db.run('DELETE FROM customers WHERE id = ?', [req.params.id]);
+    if (result.changes === 0) {
+      return res.status(404).json({ error: 'Customer not found.' });
+    }
+    res.status(200).json({ message: 'Customer and all associated addresses deleted successfully.' });
+  } catch (error) {
+    next(error);
+  } finally {
+    await db.close();
+  }
+};
+
+
+// @desc    Update a specific address
+// @route   PUT /api/addresses/:id
+exports.updateAddress = async (req, res, next) => {
+    const { addressLine, city, state, pincode } = req.body;
+
+    if (!addressLine || !city || !state || !pincode) {
+        return res.status(400).json({ error: 'All address fields are required.' });
+    }
+
+    const db = await openDb();
+    try {
+        const result = await db.run(
+            'UPDATE addresses SET addressLine = ?, city = ?, state = ?, pincode = ? WHERE id = ?',
+            [addressLine, city, state, pincode, req.params.id]
+        );
+        if (result.changes === 0) {
+            return res.status(404).json({ error: 'Address not found.' });
+        }
+        const updatedAddress = await db.get('SELECT * FROM addresses WHERE id = ?', [req.params.id]);
+        res.status(200).json(updatedAddress);
+    } catch (error) {
+        next(error);
+    } finally {
+        await db.close();
+    }
+};
